@@ -37,6 +37,10 @@ For a branch of kind `feature` (the default): a review, a cleanup that started a
 
 The gate never looks at a push of the default branch, a deletion, a push of tags or a dry run, and does nothing in a clone that has not opted in.
 
+## Forced pushes
+
+Apart from the record, a forced push turns into a permission prompt in any repository, opted in or not, and on any branch, the default one included, because it can overwrite commits on the remote. Forced means `--force`, `-f` (also bundled, as in `-uf`), `--force-with-lease`, `--mirror` or a refspec that starts with `+`. A dry run does not ask. The warning never refuses a push on its own: in a clone on `deny`, a push is refused only for an incomplete record.
+
 ## Installing the hook
 
 1. Copy `code_care_gate.py` somewhere stable, for example `~/.claude/hooks/`.
@@ -45,15 +49,15 @@ The gate never looks at a push of the default branch, a deletion, a push of tags
    ```json
    "hooks": {
      "PreToolUse": [
-       { "matcher": "Bash", "hooks": [{ "type": "command", "if": "Bash(git *)", "timeout": 10,
+       { "matcher": "Bash", "hooks": [{ "type": "command", "if": "Bash(*push*)", "timeout": 10,
            "command": "python3 \"$HOME/.claude/hooks/code_care_gate.py\" gate" }] },
-       { "matcher": "PowerShell", "hooks": [{ "type": "command", "if": "PowerShell(git *)", "timeout": 10,
+       { "matcher": "PowerShell", "hooks": [{ "type": "command", "if": "PowerShell(*push*)", "timeout": 10,
            "command": "python3 \"$HOME/.claude/hooks/code_care_gate.py\" gate" }] }
      ]
    }
    ```
 
-   The `if` filter keeps the script from starting for commands that are not `git`. It is best effort: when Claude Code cannot split a command, the hook runs anyway, and the script looks for the push itself (`cd <dir> && git push`, `git -C <dir> push`, a refspec such as `HEAD:feature`).
+   The `if` filter starts the script only for commands that contain `push`. `Bash(git *)` would start it less often, but Claude Code does not strip `env`, `bash -c`, `cmd /c` or `pwsh -Command` before matching, so a push behind them would never reach the script. The filter is best effort: when Claude Code cannot split a command, the hook runs anyway, and the script looks for the push itself (`cd <dir> && git push`, `git -C <dir> push`, `timeout 60 git push`, `bash -c "git push"`, a refspec such as `HEAD:feature`).
 3. Opt each clone in:
 
    ```bash
@@ -62,8 +66,18 @@ The gate never looks at a push of the default branch, a deletion, a push of tags
 
    With `ask`, an incomplete record turns the push into a permission prompt that says what is missing, and the person decides. With `deny`, Claude Code refuses the push and gives Claude the reason. Leave the setting unset to switch the gate off for that clone.
 
+## Tests
+
+```bash
+python test_code_care_gate.py
+```
+
+Each case hands the script the JSON Claude Code sends, for the Bash and the PowerShell tool, against throwaway repositories in a temporary folder with their own git configuration. Standard library only; it runs from any shell.
+
 ## Limits
 
+- The script sees a push behind `timeout`, `env` (`env -C <dir>` included), `nohup`, `time`, `nice`, `stdbuf`, `command`, `builtin`, `noglob`, `exec` and `xargs`; inside `bash -c`, `sh -c`, `eval`, `cmd /c`, `pwsh` or `powershell -Command` and `Invoke-Expression`; and inside `( … )`, `{ …; }`, `$( … )` and backticks. It does not see `sudo`, `Start-Process`, `-EncodedCommand`, a git alias for `push`, a branch named through a variable or a command substitution, or a script that pushes.
+- A line that starts with `git push` inside a here-document is read as a push, so it can ask when nothing will push.
 - The hook judges the whole command before it runs, so a stamp and a push in one command are judged with the record as it was: run them separately.
 - A timed-out `PreToolUse` hook does not block the tool call, so the script keeps to quick `git` queries. If it fails for any other reason it exits with a non-blocking error and the push goes through the normal permission flow.
 - It only sees pushes Claude makes through its shell tools. A person pushing from a terminal, an editor or a desktop client is outside it; a git `pre-push` hook in the repository can read the same `state` file for them.

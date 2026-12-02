@@ -20,6 +20,10 @@ a step, not against someone writing a stamp by hand.
 The gate does nothing in a clone that has not opted in:
   git config --local code-care.gate ask     (or deny)
 It never gates the default branch, a deletion, tags, or a dry run.
+Apart from the record, it asks before any forced push (--force, -f, --force-with-lease,
+--mirror or a +refspec), in any repository and on any branch, except a dry run.
+It sees a push behind wrappers (timeout, env, nohup...) and inside bash -c, eval,
+cmd /c, pwsh -Command, Invoke-Expression, subshells and groups.
 Standard library only.
 """
 
@@ -340,6 +344,208 @@ def show_dir(args):
 SEPARATORS = re.compile(r"&&|\|\||[;|\n&]")
 GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 PUSH_WITH_VALUE = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
+FORCING = {"--force", "-f", "--force-with-lease", "--mirror"}
+CHANGE_DIR = {"cd", "set-location", "pushd", "sl"}
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+REDIRECTION = re.compile(r"^(\d+|&|\*)?(>>?|<)")
+REDIRECTION_ALONE = re.compile(r"^(\d+|&|\*)?(>>?|<)$")
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SHELL_WITH_VALUE = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+POWERSHELLS = {"pwsh", "powershell"}
+POWERSHELL_WITH_VALUE = {"-executionpolicy", "-ex", "-ep", "-version", "-v", "-inputformat", "-inf",
+                         "-outputformat", "-of", "-o", "-settingsfile", "-configurationname",
+                         "-custompipename", "-windowstyle", "-w", "-psconsolefile"}
+
+# Commands that run the rest of their arguments as a command, with the options of each
+# that take a separate value. Claude Code strips most of them before it matches a
+# permission rule or a hook's `if`; env is the one it does not.
+WRAPPERS = {
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nohup": set(),
+    "time": {"-f", "--format", "-o", "--output"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "command": set(),
+    "builtin": set(),
+    "noglob": set(),
+    "exec": {"-a"},
+    "xargs": {"-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args",
+              "-P", "--max-procs", "-s", "--max-chars"},
+}
+
+
+def program(token):
+    """The program a token names: no folder, lower case, no .exe."""
+    name = os.path.basename(token).lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def split_commands(command, powershell):
+    """Cut a command line into simple commands at ; | & && || and line breaks outside quotes.
+
+    A ( or ) outside quotes comes back as an item of its own, so a cd inside a subshell
+    can be undone after it. A { that opens a block and its }, and a backtick in Bash, cut
+    too. With unbalanced quotes it cuts at every separator, quoted or not.
+    """
+    escape = "`" if powershell else "\\"
+    items, current, braces, quote, i = [], [], [], None, 0
+
+    def cut(marker=None):
+        items.append("".join(current))
+        current.clear()
+        if marker:
+            items.append(marker)
+
+    while i < len(command):
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        prev = command[i - 1] if i else ""
+        if ch == escape and quote != "'" and nxt:
+            current.append(ch + nxt)
+            i += 2
+            continue
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+            current.append(ch)
+        elif ch == "&" and (prev in ("<", ">") or nxt == ">"):
+            current.append(ch)                      # a redirection such as 2>&1 or &>log
+        elif ch in ";|&\n":
+            cut()
+        elif ch in "()":
+            cut(ch)
+        elif ch == "`" and not powershell:
+            cut()
+        elif ch == "{":
+            opens = not prev or prev.isspace() or prev in ";|&("
+            braces.append(opens)
+            if opens:
+                cut()
+            else:
+                current.append(ch)                  # ${VAR}, @{...}, HEAD@{1}
+        elif ch == "}" and braces and braces[-1]:
+            braces.pop()
+            cut()
+        elif ch == "}":
+            if braces:
+                braces.pop()
+            current.append(ch)
+        else:
+            current.append(ch)
+        i += 1
+    if quote:
+        return SEPARATORS.split(command)
+    cut()
+    return [item for item in items if item in ("(", ")") or item.strip()]
+
+
+def without_redirections(tokens):
+    kept, skip = [], False
+    for token in tokens:
+        if skip:
+            skip = False
+        elif REDIRECTION_ALONE.match(token):
+            skip = True                             # > file: the target is the next token
+        elif not REDIRECTION.match(token):
+            kept.append(token)
+    return kept
+
+
+def unwrap(tokens, folder):
+    """Drop what comes before the command that runs: assignments, PowerShell's & and
+    wrappers such as timeout or env, with their options. Returns the tokens left and the
+    folder the command runs in (env -C changes it); no tokens when nothing runs."""
+    while tokens:
+        if tokens[0] == "&" or ASSIGNMENT.match(tokens[0]):
+            tokens = tokens[1:]
+            continue
+        name = program(tokens[0])
+        if name not in WRAPPERS:
+            break
+        with_value, split, i = WRAPPERS[name], None, 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            option = tokens[i]
+            if option == "--":
+                i += 1
+                break
+            if name == "command" and not option.startswith("--") and ("v" in option or "V" in option):
+                return [], folder                   # command -v looks a program up, it runs nothing
+            key, has_value, value = option.partition("=")
+            if key in with_value and not has_value:
+                value = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 2
+            elif name == "env" and option[:2] in ("-C", "-S") and len(option) > 2:
+                key, value = option[:2], option[2:]
+                i += 1
+            else:
+                i += 1
+            if name == "env" and key in ("-C", "--chdir") and value:
+                folder = moved(folder, value)
+            if name == "env" and key in ("-S", "--split-string"):
+                split = value
+        if name == "timeout" and i < len(tokens):
+            i += 1                                  # the duration
+        while name == "env" and i < len(tokens) and ASSIGNMENT.match(tokens[i]):
+            i += 1
+        tokens = (tokens_of(split, False) if split else []) + tokens[i:]
+    return tokens, folder
+
+
+def joined(tokens):
+    """Arguments that a shell runs as one command line, put back together."""
+    if len(tokens) == 1:
+        return tokens[0]
+    return " ".join('"%s"' % t if any(c.isspace() for c in t) else t for t in tokens)
+
+
+def inner_command(tokens):
+    """The command line that a shell, eval, cmd or Invoke-Expression is given to run, as
+    (command line, whether it is PowerShell, folder to run it in or None); None otherwise."""
+    name, rest = program(tokens[0]), tokens[1:]
+    if name in SHELLS:
+        i = 0
+        while i < len(rest) and rest[i][:1] in ("-", "+"):
+            option = rest[i]
+            if option in SHELL_WITH_VALUE:
+                i += 2
+                continue
+            if not option.startswith("--") and "c" in option[1:]:
+                return (rest[i + 1], False, None) if i + 1 < len(rest) else None
+            i += 1
+        return None
+    if name == "eval" and rest:
+        return joined(rest), False, None
+    if name == "cmd":
+        for i, option in enumerate(rest):
+            if option.lower() in ("/c", "/k", "//c", "//k"):
+                return (joined(rest[i + 1:]), True, None) if rest[i + 1:] else None
+        return None
+    if name in POWERSHELLS:
+        workdir, i = None, 0
+        while i < len(rest):
+            option = rest[i].lower()
+            if option == "-c" or (len(option) >= 4 and "-command".startswith(option)):
+                return (joined(rest[i + 1:]), True, workdir) if rest[i + 1:] else None
+            if option in ("-file", "-f"):
+                return None
+            if option in ("-workingdirectory", "-wd"):
+                workdir = rest[i + 1] if i + 1 < len(rest) else None
+                i += 2
+            elif option in POWERSHELL_WITH_VALUE:
+                i += 2
+            elif option.startswith("-"):
+                i += 1
+            else:       # Windows PowerShell runs a bare argument as a command; pwsh, as a file
+                return (joined(rest[i:]), True, workdir) if name == "powershell" else None
+        return None
+    if name in ("invoke-expression", "iex"):
+        rest = [t for t in rest if t.lower() not in ("-command", "-c")]
+        return (joined(rest), True, None) if rest else None
+    return None
 
 
 def tokens_of(segment, powershell):
@@ -366,23 +572,35 @@ def moved(folder, target):
     return target if os.path.isabs(target) else os.path.join(folder, target)
 
 
-def find_pushes(command, cwd, powershell):
+def find_pushes(command, cwd, powershell, depth=0):
     """Each `git push` in the command, with the folder it runs in and its arguments."""
-    pushes = []
+    pushes, saved = [], []
     folder = native(cwd)
-    for segment in SEPARATORS.split(command):
-        tokens = tokens_of(segment.strip(), powershell)
-        while tokens and (tokens[0] == "&" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0])):
-            tokens = tokens[1:]
+    for segment in split_commands(command, powershell):
+        if segment == "(":
+            saved.append(folder)
+            continue
+        if segment == ")":
+            folder = saved.pop() if saved else folder
+            continue
+        tokens = without_redirections(tokens_of(segment.strip(), powershell))
+        tokens, here = unwrap(tokens, folder)
         if not tokens:
             continue
-        first = os.path.basename(tokens[0]).lower()
-        if first in ("cd", "set-location", "pushd", "sl") and len(tokens) > 1:
+        first = program(tokens[0])
+        if first in CHANGE_DIR and len(tokens) > 1:
             folder = moved(folder, tokens[-1])
             continue
-        if first not in ("git", "git.exe"):
+        inner = inner_command(tokens)
+        if inner:
+            line, inner_powershell, workdir = inner
+            if depth < 5:
+                pushes += find_pushes(line, moved(here, workdir) if workdir else here,
+                                      inner_powershell, depth + 1)
             continue
-        here, i = folder, 1
+        if first != "git":
+            continue
+        i = 1
         while i < len(tokens) and tokens[i].startswith("-"):
             flag = tokens[i]
             if flag == "-C" and i + 1 < len(tokens):
@@ -397,18 +615,48 @@ def find_pushes(command, cwd, powershell):
     return pushes
 
 
-def pushed_branches(repo, args):
+def push_args(args):
+    """The flags and positional arguments of a `git push`. Short flags can come bundled
+    (-uf); -o takes the rest of its word as its value."""
     flags, positionals, i = set(), [], 0
     while i < len(args):
         arg = args[i]
         if arg in PUSH_WITH_VALUE:
             i += 2
             continue
-        if arg.startswith("-"):
+        if arg.startswith("--"):
             flags.add(arg.split("=", 1)[0])
+        elif arg.startswith("-"):
+            for letter in arg[1:]:
+                if letter == "o":
+                    break
+                flags.add("-" + letter)
         else:
             positionals.append(arg)
         i += 1
+    return flags, positionals
+
+
+def forced_push(repo, args):
+    """What a forced push would overwrite, or None if the push is not forced or is a dry run."""
+    flags, positionals = push_args(args)
+    if flags & {"--dry-run", "-n"}:
+        return None
+    reasons = sorted(flags & FORCING) + [spec for spec in positionals[1:] if spec.startswith("+")]
+    if not reasons:
+        return None
+    if "--mirror" in flags:
+        target = "every ref"
+    elif flags & {"--all", "--branches"}:
+        target = "every branch"
+    else:
+        target = ", ".join(spec.lstrip("+") for spec in positionals[1:]) or current_branch(repo) or "HEAD"
+    return ("forced push of %s in %s (%s): it can overwrite commits on the remote"
+            % (target, os.path.basename(repo), ", ".join(reasons)))
+
+
+def pushed_branches(repo, args):
+    flags, positionals = push_args(args)
     if flags & {"--dry-run", "-n", "--delete", "-d"}:
         return []
     if flags & {"--all", "--branches", "--mirror"}:
@@ -444,11 +692,15 @@ def gate():
     if "push" not in command:
         return 0
     cwd = data.get("cwd") or os.getcwd()
-    findings, strict = [], False
+    findings, strict, forced, gated = [], False, False, False
     for folder, args in find_pushes(command, cwd, tool == "PowerShell"):
         repo = toplevel(folder)
         if not repo:
             continue
+        force = forced_push(repo, args)
+        if force:
+            findings.append(force)
+            forced = True
         _, mode = git(repo, "config", "--get", "code-care.gate")
         if mode not in ("ask", "deny"):
             continue
@@ -461,10 +713,15 @@ def gate():
             if problems:
                 findings.append("%s (%s): %s" % (branch, os.path.basename(repo), "; ".join(problems)))
                 strict = strict or mode == "deny"
+                gated = True
     if not findings:
         return 0
-    reason = ("code-care gate. " + " | ".join(findings) +
-              ". Record the missing steps with code_care_gate.py stamp, or push anyway if that is meant.")
+    advice = []
+    if gated:
+        advice.append("Record the missing steps with code_care_gate.py stamp, or push anyway if that is meant.")
+    if forced:
+        advice.append("Force only if replacing what the remote holds is meant.")
+    reason = "code-care gate. " + " | ".join(findings) + ". " + " ".join(advice)
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny" if strict else "ask",
