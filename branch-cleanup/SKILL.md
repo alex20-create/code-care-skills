@@ -95,7 +95,7 @@ Group the findings into **blocks**: one topic each, small enough to review in a 
 
 - **Up to about 150 changed lines** (insertions plus deletions in the `--stat` total from step 1): read the hunks yourself and find the level 2 changes without `/simplify`.
 - **Above that**, use `/simplify` to suggest level 2 changes. It applies its fixes to every uncommitted change in the tree, so run it only right after a commit, when the tree holds nothing but its own proposals, and undo anything it does outside the scope or outside the block's topic.
-- **At any size**, use `/code-review` for level 2 blocks that change logic (merged functions, rewritten conditionals), never for blocks that only remove, rename or regroup.
+- **At any size**, use `/code-review` for level 2 blocks that change logic (merged functions, rewritten conditionals), never for blocks that only remove, rename or regroup. Give it a level and a target, for example `/code-review low the uncommitted changes in src/a.js and the new file src/b.js, nothing else`: with no target it reviews the whole branch, and with no level it reuses the last one typed, even in another session.
 
 Check a tool appears in the session's skill list before relying on it, and invoke it for real rather than imitating it. The names in this file (`/simplify`, `/code-review`, `systematic-debugging`, `branch-review`) are examples: a session may list one under a plugin prefix (`superpowers:systematic-debugging`), under another name, or not at all. Match by what the skill's description covers; when a candidate has no description, its name is the only evidence, so say so; when two candidates cover the same thing, pick one and say which.
 
