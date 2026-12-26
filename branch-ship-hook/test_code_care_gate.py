@@ -23,6 +23,8 @@ SCRIPT = os.environ.get("CODE_CARE_GATE") or os.path.join(HERE, "code_care_gate.
 ASK, DENY = "ask", "deny"
 FEAT = "feat (ask)"          # the gate's finding for branch feat in the clone named ask
 FORCED = "forced push"
+UNKNOWN = "cannot tell which folder"
+FAILED = "the check failed"
 
 
 def bash_path(path):
@@ -61,7 +63,8 @@ class Gate(unittest.TestCase):
         cls.git(seed, "remote", "add", "origin", remote)
         cls.git(seed, "push", "--quiet", "origin", "main")
         cls.dirs = {"root": cls.root}
-        for name, mode in (("ask", ASK), ("deny", DENY), ("off", None), ("done", DENY)):
+        for name, mode in (("ask", ASK), ("deny", DENY), ("off", None), ("done", DENY),
+                           ("broken", ASK), ("brokendeny", DENY)):
             clone = os.path.join(cls.root, name)
             cls.git(cls.root, "clone", "--quiet", remote, clone)
             if mode:
@@ -69,6 +72,23 @@ class Gate(unittest.TestCase):
             cls.git(clone, "switch", "--quiet", "-c", "feat")
             cls.commit(clone, "feature.txt")
             cls.dirs[name] = clone
+        for name in ("broken", "brokendeny"):
+            record = os.path.join(cls.dirs[name], ".git", "code-care", "feat")
+            os.makedirs(record)
+            with open(os.path.join(record, "state"), "wb") as handle:
+                handle.write(b"kind feature\nreview \xff\xfe\n")
+        for name, mode in (("bare", ASK), ("bareoff", None)):
+            clone = os.path.join(cls.root, name)
+            cls.git(cls.root, "clone", "--quiet", "--bare", cls.dirs["ask"], clone)
+            if mode:
+                cls.git(clone, "config", "--local", "code-care.gate", mode)
+            cls.dirs[name] = clone
+        cls.dirs["tree"] = os.path.join(cls.root, "tree")
+        cls.git(cls.dirs["ask"], "worktree", "add", "--quiet", "-b", "side", cls.dirs["tree"])
+        cls.dirs["accent"] = os.path.join(cls.root, "\u00cdndice")
+        shutil.copytree(cls.dirs["ask"], cls.dirs["accent"])
+        cls.empty = os.path.join(cls.root, "empty")
+        os.mkdir(cls.empty)
         done = cls.dirs["done"]
         for stamp in (["start"], ["review"], ["cleanup", "--skipped", "test fixture"], ["checks", "exit 0"]):
             subprocess.run([sys.executable, "-X", "utf8", SCRIPT, "stamp", *stamp], cwd=done,
@@ -95,22 +115,26 @@ class Gate(unittest.TestCase):
             command = command.replace("<%s>" % name, bash_path(path) if tool == "Bash" else path)
         return command
 
-    def decide(self, command, tool, cwd):
+    def decide(self, command, tool, cwd, **how):
         payload = {"tool_name": tool, "tool_input": {"command": command}, "cwd": cwd}
-        done = subprocess.run([sys.executable, "-X", "utf8", SCRIPT, "gate"], input=json.dumps(payload),
-                              capture_output=True, text=True, encoding="utf-8", env=self.env)
+        return self.answer(json.dumps(payload, ensure_ascii=False), **how)
+
+    def answer(self, payload, env=None, utf8="utf8"):
+        """What the gate says to this text on its standard input."""
+        done = subprocess.run([sys.executable, "-X", utf8, SCRIPT, "gate"], input=payload,
+                              capture_output=True, text=True, encoding="utf-8", env=env or self.env)
         self.assertEqual(done.returncode, 0, done.stderr)
         if not done.stdout.strip():
             return None, ""
         out = json.loads(done.stdout)["hookSpecificOutput"]
         return out["permissionDecision"], out["permissionDecisionReason"]
 
-    def check(self, rows, tool="Bash"):
+    def check(self, rows, tool="Bash", **how):
         """Each row: command, the folder it runs in, the decision expected, text the reason must hold."""
         for command, where, expected, *text in rows:
             command = self.fill(command, tool)
             with self.subTest(tool=tool, command=command, cwd=where):
-                decision, reason = self.decide(command, tool, self.dirs[where])
+                decision, reason = self.decide(command, tool, self.dirs[where], **how)
                 self.assertEqual(decision, expected, reason)
                 for part in text:
                     self.assertIn(part, reason)
@@ -290,6 +314,132 @@ class Gate(unittest.TestCase):
             ("git push --force origin feat", "off", ASK, FORCED),
             ("cmd /c git push -f origin main", "ask", ASK, FORCED),
         ], tool="PowerShell")
+
+    # ------------------------------------------------------------ pushes it cannot check
+
+    def test_bash_push_in_a_folder_it_cannot_tell(self):
+        self.check([
+            ('cd "$D" && git push origin feat', "off", ASK, UNKNOWN, "$D"),
+            ('D=<ask>; cd "$D" && git push', "off", ASK, UNKNOWN),
+            ('cd "$D/.." && git push origin feat', "off", ASK, UNKNOWN),
+            ('cd "$D" && cd .. && git push origin feat', "off", ASK, UNKNOWN),
+            ('git -C "$D" push origin feat', "off", ASK, UNKNOWN),
+            ('env -C "$D" git push origin feat', "off", ASK, UNKNOWN),
+            ('cd "$(git rev-parse --show-toplevel)" && git push origin feat', "off", ASK, UNKNOWN),
+            ("cd $(git rev-parse --show-toplevel) && git push origin feat", "off", ASK, UNKNOWN),
+            ('cd "$D" && bash -c "git push origin feat"', "off", ASK, UNKNOWN),
+            ("git -C $(git rev-parse --show-toplevel) push origin feat", "off", ASK, UNKNOWN),
+            ("git -C $(dirname x)/app push origin feat", "off", ASK, UNKNOWN),
+            ("cd nowhere && git push origin feat", "off", ASK, UNKNOWN, "nowhere"),
+            ("git -C nowhere push origin feat", "off", ASK, UNKNOWN),
+            ("cd - && git push origin feat", "off", ASK, UNKNOWN),
+            ('cd "$D" && git push --force origin feat', "off", ASK, UNKNOWN, FORCED),
+            ('git -C <ask> push origin feat; git -C "$D" push', "root", ASK, FEAT, UNKNOWN),
+            ('git -C <deny> push origin feat; git -C "$D" push', "root", DENY, "feat (deny)"),
+        ])
+
+    def test_bash_unknown_folder_that_does_not_matter(self):
+        self.check([
+            ('cd "$D" && git push --dry-run origin feat', "ask", None),
+            ('cd "$D" && git push --force --dry-run origin feat', "ask", None),
+            ('cd "$D" && git push --delete origin feat', "ask", None),
+            ('cd "$D" && git push origin :feat', "ask", None),
+            ('cd "$D" && git push --tags', "ask", None),
+            ('cd "$D" && git stash push', "ask", None),
+            ("cd nowhere && echo push", "ask", None),
+            ("git; echo push", "ask", None),
+            ("git log -C $(echo x) push", "ask", None),
+            ("git -C $(git rev-parse --show-toplevel) status; git push origin feat", "off", None),
+            ("cd <off>; (git push origin feat)", "ask", None),
+            ('cd "$D"; cd <off> && git push origin feat', "ask", None),
+            ('(cd "$D" && git status); git push origin feat', "off", None),
+        ])
+
+    def test_powershell_push_in_a_folder_it_cannot_tell(self):
+        self.check([
+            ("cd $repo; git push origin feat", "off", ASK, UNKNOWN, "$repo"),
+            ('Set-Location "$env:X\\.."; git push origin feat', "off", ASK, UNKNOWN),
+            ("Set-Location (Join-Path a b); git push origin feat", "off", ASK, UNKNOWN),
+            ("Set-Location -Path (Join-Path a b); git push origin feat", "off", ASK, UNKNOWN),
+            ("git -C $repo push origin feat", "off", ASK, UNKNOWN),
+            ("Set-Location nowhere; git push origin feat", "off", ASK, UNKNOWN),
+            ("cd -; git push origin feat", "off", ASK, UNKNOWN),
+            ('cmd /c "cd /d nowhere && git push origin feat"', "off", ASK, UNKNOWN),
+            ("cd $repo; git push --dry-run", "ask", None),
+            ("cd $repo; git stash push", "ask", None),
+        ], tool="PowerShell")
+
+    def test_bash_folder_stack_and_options(self):
+        self.check([
+            ("pushd <ask> && git push origin feat", "off", ASK, FEAT),
+            ("pushd <ask> >/dev/null; popd; git push origin feat", "off", None),
+            ("pushd <off> && git status; popd && git push origin feat", "ask", ASK, FEAT),
+            ("(pushd <ask>; git status); git push origin feat", "off", None),
+            ("popd && git push origin feat", "off", ASK, UNKNOWN),
+            ("cd -P <ask> && git push origin feat", "off", ASK, FEAT),
+            ("cd <ask>  # the clone\ngit push origin feat", "off", ASK, FEAT),
+        ])
+
+    def test_powershell_folder_stack_and_options(self):
+        self.check([
+            ("Push-Location '<askwin>'; git push origin feat", "off", ASK, FEAT),
+            ("Push-Location -Path '<askwin>'; git push origin feat", "off", ASK, FEAT),
+            ("chdir '<askwin>'; git push origin feat", "off", ASK, FEAT),
+            ("Push-Location '<askwin>'; git status; Pop-Location; git push origin feat", "off", None),
+            ("Push-Location '<offwin>'; git status; Pop-Location; git push origin feat", "ask", ASK, FEAT),
+            ("Push-Location; cd '<askwin>'; Pop-Location; git push origin feat", "off", None),
+            ("Set-Location '<askwin>' -ErrorAction Stop; git push origin feat", "off", ASK, FEAT),
+            ("Set-Location -LiteralPath '<offwin>' -ErrorAction Stop; git push origin feat", "ask", None),
+            ('cmd /c "chdir /d <askwin> && git push origin feat"', "off", ASK, FEAT),
+        ], tool="PowerShell")
+
+    def test_push_from_a_worktree_or_a_bare_repository(self):
+        self.check([
+            ("git push origin side", "tree", ASK, "side (tree)"),
+            ("git push origin feat", "bare", ASK, "feat (bare)"),
+            ("git push origin feat", "bareoff", None),
+        ])
+
+    def test_check_that_fails(self):
+        self.check([
+            ("git push origin feat", "broken", ASK, FAILED),
+            ("git push origin feat", "brokendeny", ASK, FAILED),
+            ("git push --force origin feat", "broken", ASK, FAILED, FORCED),
+            ("git -C <broken> push origin feat; git -C <deny> push origin feat", "root", DENY,
+             FAILED, "feat (deny)"),
+            ("git push --dry-run origin feat", "broken", None),
+            ("git stash push", "broken", None),
+        ])
+        self.check([("git push origin feat", "broken", ASK, FAILED)], tool="PowerShell")
+
+    def test_git_that_cannot_run(self):
+        env = dict(self.env, PATH=self.empty)
+        rows = [
+            ("git push origin feat", "ask", ASK, FAILED, "git cannot be run"),
+            ("git push origin feat", "off", ASK, FAILED),
+            ("git push --dry-run origin feat", "ask", None),
+            ("git stash push", "ask", None),
+            ("echo push", "ask", None),
+        ]
+        self.check(rows, env=env)
+        self.check(rows, tool="PowerShell", env=env)
+
+    def test_input_it_cannot_read(self):
+        push = {"tool_name": "Bash", "tool_input": {"command": "git push"}}
+        for payload in ("{not json", "", "[]", json.dumps(dict(push, tool_input="git push")),
+                        json.dumps(push)[:-3]):
+            with self.subTest(payload=payload):
+                decision, reason = self.answer(payload)
+                self.assertEqual(decision, ASK)
+                self.assertIn(FAILED, reason)
+        with self.subTest("a tool the gate does not look at"):
+            self.assertEqual(self.answer(json.dumps(dict(push, tool_name="Read"))), (None, ""))
+
+    def test_accents_without_python_utf8_mode(self):
+        self.check([
+            ("git push origin feat", "accent", ASK, "feat ("),
+            ("git commit -m '\u00cdndice' && git push origin feat", "off", None),
+        ], utf8="utf8=0")
 
 
 if __name__ == "__main__":
