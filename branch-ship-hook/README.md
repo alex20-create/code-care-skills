@@ -41,6 +41,16 @@ The gate never looks at a push of the default branch, a deletion, a push of tags
 
 Apart from the record, a forced push turns into a permission prompt in any repository, opted in or not, and on any branch, the default one included, because it can overwrite commits on the remote. Forced means `--force`, `-f` (also bundled, as in `-uf`), `--force-with-lease`, `--mirror` or a refspec that starts with `+`. A dry run does not ask. The warning never refuses a push on its own: in a clone on `deny`, a push is refused only for an incomplete record.
 
+## When it cannot check a push
+
+A gate that fails must not let a push through without a word, so it turns the push into a permission prompt that says why, and never refuses it, in a clone on `deny` too:
+
+- **It cannot tell the folder of the push:** a variable or a command substitution (`cd "$DIR" && git push`, `git -C "$DIR" push`), a folder that does not exist when the hook runs (a clone or worktree made in the same command included), `cd -`, a `popd` without its `pushd`. It cannot know whether that clone has opted in, so it asks anyway. An absolute path after it settles the folder again. A dry run, a deletion or a push of tags does not ask, since the gate lets those through in any repository.
+- **`git` cannot be run**, or the check itself fails, for example on a damaged record.
+- **It cannot read the hook's input.** This and a failure while it reads the command are the only cases where a command that merely contains the word `push` can ask.
+
+A folder that exists and is not in a repository stays silent: `git push` fails there on its own.
+
 ## Installing the hook
 
 1. Copy `code_care_gate.py` somewhere stable, for example `~/.claude/hooks/`.
@@ -76,8 +86,8 @@ Each case hands the script the JSON Claude Code sends, for the Bash and the Powe
 
 ## Limits
 
-- The script sees a push behind `timeout`, `env` (`env -C <dir>` included), `nohup`, `time`, `nice`, `stdbuf`, `command`, `builtin`, `noglob`, `exec` and `xargs`; inside `bash -c`, `sh -c`, `eval`, `cmd /c`, `pwsh` or `powershell -Command` and `Invoke-Expression`; and inside `( … )`, `{ …; }`, `$( … )` and backticks. It does not see `sudo`, `Start-Process`, `-EncodedCommand`, a git alias for `push`, a branch named through a variable or a command substitution, or a script that pushes.
+- The script sees a push behind `timeout`, `env` (`env -C <dir>` included), `nohup`, `time`, `nice`, `stdbuf`, `command`, `builtin`, `noglob`, `exec` and `xargs`; inside `bash -c`, `sh -c`, `eval`, `cmd /c`, `pwsh` or `powershell -Command` and `Invoke-Expression`; and inside `( … )`, `{ …; }`, `$( … )` and backticks. It follows `cd`, `chdir`, `Set-Location`, `pushd`, `Push-Location`, `popd` and `Pop-Location`. It lets through without a word what it does not see: `sudo`, `Start-Process`, `-EncodedCommand`, a git alias for `push`, a branch named through a variable or a command substitution (`git push origin "$BRANCH"`), a repository named with `--git-dir` or `GIT_DIR`, or a script that pushes.
 - A line that starts with `git push` inside a here-document is read as a push, so it can ask when nothing will push.
 - The hook judges the whole command before it runs, so a stamp and a push in one command are judged with the record as it was: run them separately.
-- A timed-out `PreToolUse` hook does not block the tool call, so the script keeps to quick `git` queries. If it fails for any other reason it exits with a non-blocking error and the push goes through the normal permission flow.
+- A timed-out `PreToolUse` hook does not block the tool call, so the script keeps to quick `git` queries. Nor does a script that Python cannot compile: both let the push go through the normal permission flow.
 - It only sees pushes Claude makes through its shell tools. A person pushing from a terminal, an editor or a desktop client is outside it; a git `pre-push` hook in the repository can read the same `state` file for them.

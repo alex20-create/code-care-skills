@@ -24,6 +24,9 @@ Apart from the record, it asks before any forced push (--force, -f, --force-with
 --mirror or a +refspec), in any repository and on any branch, except a dry run.
 It sees a push behind wrappers (timeout, env, nohup...) and inside bash -c, eval,
 cmd /c, pwsh -Command, Invoke-Expression, subshells and groups.
+When it cannot check a push it asks, and never refuses: a folder it cannot tell (a
+variable, one that does not exist), git that cannot be run, input it cannot read, or
+an error of its own.
 Standard library only.
 """
 
@@ -48,8 +51,8 @@ def git(repo, *args):
             ["git", "-C", repo, *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-    except OSError:
-        return 1, ""
+    except OSError as error:
+        raise SystemExit("git cannot be run: %s" % error)
     return done.returncode, done.stdout.strip()
 
 
@@ -58,6 +61,12 @@ def toplevel(path):
         return None
     code, out = git(path, "rev-parse", "--show-toplevel")
     return out if code == 0 and out else None
+
+
+def repository(folder):
+    """What a push in folder would push from, or None when it is not in a repository. A bare
+    repository has no top level, and git works in it all the same."""
+    return toplevel(folder) or (folder if git(folder, "rev-parse", "--git-dir")[0] == 0 else None)
 
 
 def common_dir(repo):
@@ -345,7 +354,10 @@ SEPARATORS = re.compile(r"&&|\|\||[;|\n&]")
 GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 PUSH_WITH_VALUE = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
 FORCING = {"--force", "-f", "--force-with-lease", "--mirror"}
-CHANGE_DIR = {"cd", "set-location", "pushd", "sl"}
+PUSH_DIR = {"pushd", "push-location"}
+POP_DIR = {"popd", "pop-location"}
+CHANGE_DIR = {"cd", "chdir", "set-location", "sl"} | PUSH_DIR
+CHANGE_DIR_WITH_VALUE = {"-stackname", "-erroraction", "-ea", "-warningaction", "-wa"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 REDIRECTION = re.compile(r"^(\d+|&|\*)?(>>?|<)")
 REDIRECTION_ALONE = re.compile(r"^(\d+|&|\*)?(>>?|<)$")
@@ -567,29 +579,75 @@ def native(path):
     return path
 
 
+class Unknown:
+    """A folder the gate cannot tell, with the text that named it in the command."""
+
+    def __init__(self, target):
+        self.target = target
+
+
 def moved(folder, target):
-    target = native(os.path.expanduser(target))
-    return target if os.path.isabs(target) else os.path.join(folder, target)
+    """Where a change from folder to target ends, or Unknown. An unknown folder stays so
+    until an absolute path."""
+    if not target:
+        return folder
+    # "-" is the folder before this one. "$X/.." has to stop here: Windows drops both
+    # parts without looking, and would find a folder that is not the one meant.
+    if target in ("-", "+") or "$" in target or "`" in target:
+        return Unknown(target)
+    path = native(os.path.expanduser(target))
+    if not os.path.isabs(path):
+        if isinstance(folder, Unknown):
+            return folder
+        path = os.path.join(folder, path)
+    return path if os.path.isdir(path) else Unknown(target)
+
+
+def change_dir_target(args):
+    """The folder that cd, Set-Location or Push-Location is given, or None."""
+    i = 0
+    while i < len(args):
+        if args[i].lower() in CHANGE_DIR_WITH_VALUE:
+            i += 2
+        elif args[i].lower() == "/d" and i + 1 < len(args):     # cmd's cd /d
+            i += 1
+        elif args[i].startswith("-") and args[i] != "-":
+            i += 1                                              # -Path, -P, --
+        else:
+            return args[i]
+    return None
 
 
 def find_pushes(command, cwd, powershell, depth=0):
-    """Each `git push` in the command, with the folder it runs in and its arguments."""
-    pushes, saved = [], []
-    folder = native(cwd)
-    for segment in split_commands(command, powershell):
+    """Each `git push` in the command, with the folder it runs in (or Unknown) and its arguments."""
+    pushes, saved, stack = [], [], []
+    folder = cwd
+    segments, dangling = split_commands(command, powershell), None
+    for at, segment in enumerate(segments):
         if segment == "(":
-            saved.append(folder)
+            saved.append((folder, list(stack)))
             continue
         if segment == ")":
-            folder = saved.pop() if saved else folder
+            folder, stack = saved.pop() if saved else (folder, stack)
             continue
+        if dangling == len(saved):                  # what follows the ) of git -C $(...)
+            segment, dangling = "git -C '$(...)'" + segment, None
         tokens = without_redirections(tokens_of(segment.strip(), powershell))
         tokens, here = unwrap(tokens, folder)
         if not tokens:
             continue
         first = program(tokens[0])
-        if first in CHANGE_DIR and len(tokens) > 1:
-            folder = moved(folder, tokens[-1])
+        if first in CHANGE_DIR:
+            if first in PUSH_DIR:
+                stack.append(folder)
+            target = change_dir_target(tokens[1:])
+            if (target or "$").endswith("$") and segments[at + 1:at + 2] == ["("]:
+                folder = Unknown(segment.strip() + "(...)")     # cd $(...), Set-Location (...)
+            elif target is not None:
+                folder = moved(folder, target)
+            continue
+        if first in POP_DIR:
+            folder = stack.pop() if stack and len(tokens) == 1 else Unknown(segment.strip())
             continue
         inner = inner_command(tokens)
         if inner:
@@ -612,6 +670,8 @@ def find_pushes(command, cwd, powershell, depth=0):
                 i += 1
         if i < len(tokens) and tokens[i] == "push":
             pushes.append((here, tokens[i + 1:]))
+        elif i >= len(tokens) and "-C" in tokens[-2:] and segments[at + 1:at + 2] == ["("]:
+            dangling = len(saved)
     return pushes
 
 
@@ -637,12 +697,29 @@ def push_args(args):
     return flags, positionals
 
 
+def forcing(args):
+    """What makes this push a forced one; nothing if it is not forced or is a dry run."""
+    flags, positionals = push_args(args)
+    if flags & {"--dry-run", "-n"}:
+        return []
+    return sorted(flags & FORCING) + [spec for spec in positionals[1:] if spec.startswith("+")]
+
+
+def pushes_no_branch(args):
+    """Whether this is a dry run, a deletion or a push of tags, whatever the repository."""
+    flags, positionals = push_args(args)
+    if flags & {"--dry-run", "-n", "--delete", "-d"}:
+        return True
+    if flags & {"--all", "--branches", "--mirror"}:
+        return False
+    refspecs = positionals[1:]
+    return all(spec.startswith(":") for spec in refspecs) if refspecs else "--tags" in flags
+
+
 def forced_push(repo, args):
     """What a forced push would overwrite, or None if the push is not forced or is a dry run."""
     flags, positionals = push_args(args)
-    if flags & {"--dry-run", "-n"}:
-        return None
-    reasons = sorted(flags & FORCING) + [spec for spec in positionals[1:] if spec.startswith("+")]
+    reasons = forcing(args)
     if not reasons:
         return None
     if "--mirror" in flags:
@@ -656,16 +733,16 @@ def forced_push(repo, args):
 
 
 def pushed_branches(repo, args):
-    flags, positionals = push_args(args)
-    if flags & {"--dry-run", "-n", "--delete", "-d"}:
+    if pushes_no_branch(args):
         return []
+    flags, positionals = push_args(args)
     if flags & {"--all", "--branches", "--mirror"}:
         code, out = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
         return out.splitlines() if code == 0 else []
     refspecs = positionals[1:]
     current = current_branch(repo)
     if not refspecs:
-        return [] if "--tags" in flags or not current else [current]
+        return [current] if current else []
     branches = []
     for spec in refspecs:
         source = spec.lstrip("+").split(":", 1)[0]
@@ -680,54 +757,79 @@ def pushed_branches(repo, args):
     return branches
 
 
-def gate():
-    try:
-        data = json.load(sys.stdin)
-    except ValueError:
-        return 0
-    tool = data.get("tool_name", "")
-    if tool not in ("Bash", "PowerShell"):
-        return 0
-    command = (data.get("tool_input") or {}).get("command", "") or ""
-    if "push" not in command:
-        return 0
-    cwd = data.get("cwd") or os.getcwd()
-    findings, strict, forced, gated = [], False, False, False
-    for folder, args in find_pushes(command, cwd, tool == "PowerShell"):
-        repo = toplevel(folder)
-        if not repo:
+ADVICE = {
+    "incomplete": "Record the missing steps with code_care_gate.py stamp, or push anyway if that is meant.",
+    "forced": "Force only if replacing what the remote holds is meant.",
+    "unknown": "Allow it if the push is meant; with the folder written out in full it can be checked.",
+    "failed": "Allow it if the push is meant.",
+}
+
+
+def failure(error):
+    kind = "" if isinstance(error, SystemExit) else type(error).__name__ + ": "
+    return "the check failed (%s%s)" % (kind, error)
+
+
+def check_push(folder, args):
+    """What to say about one push, and why: keys of ADVICE, and "refuse" when the record is
+    incomplete in a clone on deny."""
+    force = forcing(args)
+    if not force and pushes_no_branch(args):
+        return [], set()
+    why = {"forced"} if force else set()
+    if isinstance(folder, Unknown):
+        what = "forced push (%s)" % ", ".join(force) if force else "push"
+        return ["cannot tell which folder %s is, so this %s was not checked" % (folder.target, what)], why | {"unknown"}
+    repo = repository(folder)
+    if not repo:
+        return [], set()                            # git push fails there on its own
+    findings = [forced_push(repo, args)] if force else []
+    _, mode = git(repo, "config", "--get", "code-care.gate")
+    if mode not in ("ask", "deny"):
+        return findings, why
+    default = default_branch(repo)
+    for branch in pushed_branches(repo, args):
+        if branch == default:
             continue
-        force = forced_push(repo, args)
-        if force:
-            findings.append(force)
-            forced = True
-        _, mode = git(repo, "config", "--get", "code-care.gate")
-        if mode not in ("ask", "deny"):
-            continue
-        default = default_branch(repo)
-        for branch in pushed_branches(repo, args):
-            if branch == default:
-                continue
-            tip = branch_tip(repo, branch)
+        tip = branch_tip(repo, branch)
+        try:
             problems = evaluate(repo, branch, tip) if tip else []
             if problems:
-                findings.append("%s (%s): %s" % (branch, os.path.basename(repo), "; ".join(problems)))
-                strict = strict or mode == "deny"
-                gated = True
-    if not findings:
-        return 0
-    advice = []
-    if gated:
-        advice.append("Record the missing steps with code_care_gate.py stamp, or push anyway if that is meant.")
-    if forced:
-        advice.append("Force only if replacing what the remote holds is meant.")
-    reason = "code-care gate. " + " | ".join(findings) + ". " + " ".join(advice)
+                why |= {"incomplete", "refuse"} if mode == "deny" else {"incomplete"}
+        except (Exception, SystemExit) as error:    # ask, and keep what the other pushes found
+            problems = [failure(error)]
+            why.add("failed")
+        if problems:
+            findings.append("%s (%s): %s" % (branch, os.path.basename(repo), "; ".join(problems)))
+    return findings, why
+
+
+def answer(decision, reason):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
-        "permissionDecision": "deny" if strict else "ask",
-        "permissionDecisionReason": reason,
+        "permissionDecision": decision,
+        "permissionDecisionReason": "code-care gate. " + reason,
     }}))
-    return 0
+
+
+def gate():
+    data = json.loads(sys.stdin.buffer.read())      # bytes: JSON is UTF-8, whatever the locale
+    tool = data.get("tool_name", "")
+    if tool not in ("Bash", "PowerShell"):
+        return
+    command = (data.get("tool_input") or {}).get("command", "") or ""
+    if "push" not in command:
+        return
+    cwd = native(data.get("cwd") or os.getcwd())
+    findings, why = [], set()
+    for folder, args in find_pushes(command, cwd if os.path.isdir(cwd) else Unknown(cwd),
+                                    tool == "PowerShell"):
+        found, reasons = check_push(folder, args)
+        findings += found
+        why |= reasons
+    if findings:
+        advice = [text for key, text in ADVICE.items() if key in why]
+        answer("deny" if "refuse" in why else "ask", " | ".join(findings) + ". " + " ".join(advice))
 
 
 def main(argv):
@@ -736,14 +838,13 @@ def main(argv):
         return 2
     command, rest = argv[0], argv[1:]
     if command == "gate":
+        # Any other exit code than 0 lets the push through without a word, so a gate that
+        # fails has to ask. It only runs for commands that hold "push".
         try:
-            return gate()
-        except SystemExit as stop:
-            print("code-care gate: %s" % stop, file=sys.stderr)
-            return 1
-        except Exception as error:  # a broken gate must not block every command
-            print("code-care gate failed: %s" % error, file=sys.stderr)
-            return 1
+            gate()
+        except (Exception, SystemExit) as error:
+            answer("ask", failure(error) + ", so this command was not checked. Allow it if it is meant.")
+        return 0
     if command == "stamp":
         stamp(rest)
         return 0
